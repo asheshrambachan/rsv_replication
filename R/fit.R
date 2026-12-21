@@ -142,7 +142,8 @@ fit_all_models <- function(R_train, X_train = NULL, Y, D, S_e, S_o,
     train_pred_Y, # data.frame with pred_Y0, pred_Y1, ...
     pred_D = train_pred_D,
     pred_S_e = train_pred_S_e,
-    pred_S_o = train_pred_S_o
+    pred_S_o = train_pred_S_o,
+    check.names = FALSE  # Preserve numeric outcome labels such as pred_Y-1.
     )
   
   if (!is.null(X_train) && !is.null(X_cols) && length(X_cols) > 0) {
@@ -436,6 +437,13 @@ fit_randomforest_multicat <- function(XR_train, y, XR_test, y_levels, spec, seed
   
   if (!is.factor(y)) {
     y = factor(y, levels = y_levels)
+  }
+  # ranger drops unused response levels, which would misalign the predicted
+  # probability columns and invalidate a pooled cross-fitted contrast.
+  absent <- levels(y)[tabulate(y, nbins = nlevels(y)) == 0L]
+  if (length(absent)) {
+    stop("Missing primary outcome level(s) in observational training data: ",
+         paste(absent, collapse = ", "))
   }
   
   # Build parameter list for ranger

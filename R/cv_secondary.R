@@ -1,65 +1,23 @@
-# Cross-fitted secondary calibration for binary primary outcomes, without X.
+# Cross-fitted secondary calibration for discrete numeric primary outcomes, without X.
 # Prediction models and training target centers are learned outside each fold.
 # Analysis q is centered on pooled observational records; g is never recentered.
 # The same variance weights are used for each with/without calibration pair.
 
 .cv_secondary_evaluate <- function(df, secondary, g, basis, theta_init,
                                    sigma2.quantile, sigma2.lower,
-                                   target_names = colnames(g)) {
-  state <- fit_secondary_targets(df$Y, secondary, df$S_o, df$S_e, basis = basis)
-  targets <- apply_secondary_targets(state, df$Y, df$S_o, secondary, df$S_e)
-  if (any(!colnames(targets) %in% target_names) || !identical(colnames(g), target_names)) {
-    stop("Calibration target coordinates changed.")
-  }
-  q <- matrix(0, nrow(df), length(target_names), dimnames = list(NULL, target_names))
-  q[, colnames(targets)] <- targets
-  counts <- compute_counts(df, c(0, 1), character())
-  deltas <- compute_deltas(df, c(0, 1), 0, use_pred = FALSE)
-  if (any(!is.finite(as.matrix(deltas)))) stop("Absent outcome/treatment cell or nonfinite deltas.")
-  H0 <- compute_H(df, y_levels = c(0, 1), yK = 0,
-                  X_cols = character(), sigma2 = 1, counts = counts)$H_Y1
-  stages <- c("uncalibrated_unit", "calibrated_unit",
-              "uncalibrated_weighted", "calibrated_weighted")
-  rows <- vector("list", 4L)
-  weights <- matrix(NA_real_, nrow(df), 4L, dimnames = list(NULL, stages))
-  calibrations <- list()
-  variance <- NULL
-  variance_error <- tryCatch({
-    variance <- if ("pred_sigma2" %in% names(df)) {
-      .variance_from_predictions(df, sigma2.quantile, sigma2.lower)
-    } else compute_sigma2(df, theta_init, c(0, 1), sigma2.lower, sigma2.quantile)
-    if (any(!is.finite(variance)) || any(variance <= 0)) stop("Variance weights must be finite and positive.")
-    NULL
-  }, error = function(e) conditionMessage(e))
-  for (j in seq_along(stages)) {
-    rows[[j]] <- tryCatch({
-      weighted <- j > 2L
-      if (weighted && !is.null(variance_error)) stop(variance_error)
-      v <- if (weighted) variance else 1
-      H <- H0 / v
-      correction <- NULL
-      if (j %% 2L == 0L) {
-        correction <- calibrate_secondary(q, g, H, v)
-        H <- correction$H
-        calibrations[[stages[j]]] <- correction
-      }
-      weights[, j] <- H
-      .secondary_score_row(stages[j], H, deltas, df$S_o, correction)
-    }, error = function(e) {
-      row <- .secondary_score_row(stages[j], H0, deltas, df$S_o)
-      row[setdiff(names(row), c("stage", "status"))] <- NA_real_
-      row$status <- conditionMessage(e)
-      row
-    })
-  }
-  list(results = do.call(rbind, rows), weights = as.data.frame(weights),
-       q = q, state = state, counts = counts, deltas = deltas,
-       calibrations = calibrations, sigma2 = variance)
+                                   target_names = colnames(g),
+                                   y_levels = c(0, 1), yK = y_levels[1L]) {
+  .secondary_evaluate_predictions(df, secondary, g, basis,
+    sigma2.quantile = sigma2.quantile, sigma2.lower = sigma2.lower,
+    target_names = target_names, y_levels = y_levels, yK = yK, cv_theta_init = theta_init)
 }
 
 #' Cross-fitted RSV with and without secondary-outcome calibration.
 #'
-#' Binary Y (0/1), random forests, no baseline X. Uses cv.rsv() for the
+#' Set y_levels to the numeric support of Y. yK defaults to its first level.
+#' For K > 2, weights[[stage]] has K-1 columns and effects[[stage]] stores
+#' the raw moment system and probability effects. tau is in the supplied units.
+#' Uses random forests without baseline X. Uses cv.rsv() for the
 #' unchanged primary nuisance/variance fits. Plugin is the default; regression
 #' uses cv.rsv()'s training-only preliminary effects, regressions and floors.
 #' Returns paired unit and variance-weighted stages on shared predictions.
@@ -71,10 +29,12 @@ cv.rsv_secondary <- function(Y, D, S_e, S_o, R, secondary, models,
                              sigma2.method = c("plugin", "regression"),
                              sigma2_model = NULL, sigma2.quantile = .01,
                              sigma2.lower = NULL, seed = 42L,
-                             num.threads = 1L, keep_fits = FALSE, X = NULL) {
+                             num.threads = 1L, keep_fits = FALSE, X = NULL,
+                             base_fit = NULL, y_levels = c(0, 1), yK = NULL) {
   cl <- match.call()
   validate_required_inputs(Y, D, S_e, S_o)
-  roles <- .secondary_target_roles(Y, S_o, S_e, c(0, 1), X)
+  yK <- .secondary_reference(y_levels, yK)
+  roles <- .secondary_target_roles(Y, S_o, S_e, y_levels, X)
   S_e <- roles$S_e; S_o <- roles$S_o
   if (!(is.numeric(D) || is.logical(D)) || anyNA(D[S_e]) || any(!D[S_e] %in% 0:1)) {
     stop("Experimental D must be observed and binary.")
@@ -95,13 +55,36 @@ cv.rsv_secondary <- function(Y, D, S_e, S_o, R, secondary, models,
   }
   sigma2.method <- match.arg(sigma2.method)
   .variance_prediction_floor(1, sigma2.quantile, sigma2.lower)
-  state <- fit_secondary_targets(Y, secondary, S_o, S_e, basis = secondary_basis)
+  state <- fit_secondary_targets(Y, secondary, S_o, S_e, y_levels, basis = secondary_basis)
   target_names <- state$target_names
-  base <- cv.rsv(Y, D, S_e, S_o, R, models = models, nfolds = nfolds,
-    clusters = clusters, y_levels = c(0, 1), yK = 0, seed = seed,
-    num.threads = num.threads, sigma2.method = sigma2.method,
-    sigma2_model = sigma2_model, sigma2.quantile = sigma2.quantile,
-    sigma2.lower = sigma2.lower)
+  if (is.null(base_fit)) {
+    base <- cv.rsv(Y, D, S_e, S_o, R, models = models, nfolds = nfolds,
+      clusters = clusters, y_levels = y_levels, yK = yK, seed = seed,
+      num.threads = num.threads, sigma2.method = sigma2.method,
+      sigma2_model = sigma2_model, sigma2.quantile = sigma2.quantile,
+      sigma2.lower = sigma2.lower)
+  } else {
+    # Compare alternative secondary bases on the SAME primary nuisance
+    # predictions. Accept only an aligned ordinary CV fit without X.
+    # The caller must have fitted it with the indicated seed/model settings.
+    same <- function(a, b) isTRUE(all.equal(a, b, tolerance = 0, check.attributes = FALSE))
+    if (!inherits(base_fit, "cv.rsv") || is.null(seed) ||
+        !is.null(base_fit$X) || !same(base_fit$y_levels, y_levels) ||
+        !same(base_fit$yK %||% base_fit$y_levels[1L], yK) ||
+        !same(base_fit$Y, Y) || !same(base_fit$D, D) ||
+        !identical(as.logical(base_fit$S_e), S_e) ||
+        !identical(as.logical(base_fit$S_o), S_o) ||
+        !identical(base_fit$R, R) || !same(base_fit$nfolds, nfolds) ||
+        !same(base_fit$clusters, clusters) || !identical(base_fit$models, specs) ||
+        !identical(base_fit$sigma2.method, sigma2.method) ||
+        !same(base_fit$sigma2.quantile, sigma2.quantile) ||
+        !same(base_fit$sigma2.lower, sigma2.lower) ||
+        !identical(base_fit$sigma2_model, .resolve_variance_model(sigma2.method, sigma2_model, specs)) ||
+        !identical(base_fit$fold_ids, make_folds(length(Y), nfolds, seed, clusters))) {
+      stop("base_fit must use the same masked data, imagery, folds and primary nuisance/variance settings.")
+    }
+    base <- base_fit
+  }
   g <- matrix(0, length(Y), length(target_names), dimnames = list(NULL, target_names))
   training_states <- vector("list", nfolds)
   training_errors <- rep(NA_character_, nfolds)
@@ -110,7 +93,7 @@ cv.rsv_secondary <- function(Y, D, S_e, S_o, R, secondary, models,
     train <- base$fold_ids != k; test <- base$fold_ids == k
     error <- tryCatch({
       train_state <- fit_secondary_targets(Y[train], secondary[train, , drop = FALSE],
-        S_o[train], S_e[train], basis = secondary_basis)
+        S_o[train], S_e[train], y_levels, basis = secondary_basis)
       if (!identical(train_state$target_names, target_names)) {
         stop("Training support changes calibration targets; use adequate cell support.")
       }
@@ -134,9 +117,9 @@ cv.rsv_secondary <- function(Y, D, S_e, S_o, R, secondary, models,
     }
   }
   df <- .ensure_numeric_indicators(cbind(data.frame(Y, D, S_e, S_o), base$pooled_predictions))
-  theta_init <- compute_theta_init(df, c(0, 1), yK = 0, X_cols = character())
+  theta_init <- compute_theta_init(df, y_levels, yK = yK, X_cols = character())
   evaluated <- .cv_secondary_evaluate(df, secondary, g, secondary_basis,
-    theta_init, sigma2.quantile, sigma2.lower)
+    theta_init, sigma2.quantile, sigma2.lower, y_levels = y_levels, yK = yK)
   if (any(!is.na(training_errors))) {
     evaluated$results$status[c(2, 4)] <- paste("Secondary training failed:", paste(
       paste0("fold ", which(!is.na(training_errors)), ": ", training_errors[!is.na(training_errors)]),
@@ -164,7 +147,7 @@ cv.rsv_secondary <- function(Y, D, S_e, S_o, R, secondary, models,
 add_se.cv.rsv_secondary <- function(object, method = "score_bootstrap", B = 1000L,
                                     clusters = object$clusters, strata = NULL,
                                     level = .95, seed = 42L, num.threads = 1L,
-                                    progress = FALSE) {
+                                    progress = FALSE, by_level = length(object$y_levels) > 2L) {
   if (!identical(method, "score_bootstrap")) stop("Use method = 'score_bootstrap'.")
   if (length(B) != 1L || !is.numeric(B) || !is.finite(B) || B < 2 || B != as.integer(B)) {
     stop("B must be an integer of at least two.")
@@ -176,23 +159,29 @@ add_se.cv.rsv_secondary <- function(object, method = "score_bootstrap", B = 1000
   if (length(seed) != 1L || !is.finite(seed) || seed < 0 || seed != as.integer(seed) ||
       seed + B > .Machine$integer.max) stop("Invalid bootstrap seed.")
   plan <- .bootstrap_resampling_plan(nrow(object$data), clusters, strata)
+  if (by_level) missing_levels <- .secondary_level_matrix(object) * NA_real_
   run_one <- function(b) {
     set.seed(seed + b)
     rows <- .draw_bootstrap_rows(plan)
-    draw <- tryCatch(.cv_secondary_evaluate(object$data[rows, , drop = FALSE],
+    evaluated <- tryCatch(.cv_secondary_evaluate(object$data[rows, , drop = FALSE],
       object$secondary[rows, , drop = FALSE], object$g[rows, , drop = FALSE],
       object$secondary_basis, object$theta_init, object$sigma2.quantile,
-      object$sigma2.lower, colnames(object$q))$results, error = function(e) {
+      object$sigma2.lower, colnames(object$q), object$state$y_levels,
+      object$yK %||% object$state$y_levels[1L]), error = function(e) {
         out <- object$results
         out[setdiff(names(out), c("stage", "status"))] <- NA_real_
         out$status <- conditionMessage(e)
-        out
+        list(results = out)
       })
+    draw <- evaluated$results
     draw$draw <- b
     if (progress && (b %% 200L == 0L || b == B)) cat("  Bootstrap", b, "/", B, "\n")
-    draw
+    if (!by_level) return(draw)
+    list(draw = draw, levels = if (is.null(evaluated$effects)) missing_levels else
+      .secondary_level_matrix(evaluated))
   }
-  draws <- do.call(rbind, parallel::mclapply(seq_len(B), run_one, mc.cores = num.threads))
+  runs <- parallel::mclapply(seq_len(B), run_one, mc.cores = num.threads)
+  draws <- do.call(rbind, if (by_level) lapply(runs, "[[", "draw") else runs)
   z <- stats::qnorm(1 - (1 - level) / 2)
   inference <- lapply(seq_len(nrow(object$results)), function(j) {
     point <- object$results[j, ]; d <- draws[draws$stage == point$stage, ]
@@ -212,6 +201,8 @@ add_se.cv.rsv_secondary <- function(object, method = "score_bootstrap", B = 1000
     n_failed = object$inference$failed_draws[object$inference$stage == "calibrated_weighted"],
     seed_draws = seed + seq_len(B),
     limitation = "Out-of-fold predictions fixed; prediction-learning uncertainty excluded.")
+  if (by_level) object$bootstrap$level_draws <- do.call(rbind, lapply(runs, "[[", "levels"))
+  object$level_effects <- .secondary_level_inference(object, level)
   object$se <- object$inference$se[object$inference$stage == "calibrated_weighted"]
   object$vcov <- matrix(object$se^2, 1, 1, dimnames = list("D", "D"))
   object$se.method <- method

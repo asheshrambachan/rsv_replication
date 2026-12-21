@@ -56,13 +56,10 @@ compute_relevance_ate <- function(denom_raw, y_levels, yK, pi_weights = NULL) {
   data
 }
 
-.get_yK_value <- function(y_levels, theta_init){
-  yj_cols <- names(theta_init) |>
-    grep(pattern = "^theta_Y", value = TRUE) |>
-    sub(pattern = "^theta_Y", replacement = "") |>
-    type.convert(as.is = TRUE)
-  yK <- setdiff(y_levels, yj_cols)
-  yK
+.get_yK_value <- function(y_levels, theta_init) {
+  # Match the names we created. Parsing a bin mean back from its printed
+  # decimal representation can change the last digits and lose the reference.
+  y_levels[!paste0("theta_Y", y_levels) %in% names(theta_init)]
 }
 
 #' Compute stratified counts for RSV estimation

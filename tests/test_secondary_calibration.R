@@ -20,7 +20,8 @@ expected <- cbind(
 )
 stopifnot(max(abs(q - expected)) < 1e-14, max(abs(colMeans(q))) < 1e-14)
 stopifnot(q[6, 2] != 0, all(q[7:8, ] == 0), state$n_overlap_training == 1L)
-stopifnot(identical(state$groups[[1]]$n_observational, 3L))
+stopifnot(identical(state$diagnostics$n_observational, c(3L, 3L)),
+          all(state$diagnostics$cell_probability == 3/8))
 # Version-1 states used the same binary means/transforms, without the new
 # specification metadata or group-specific target-column mapping.
 legacy <- state
@@ -32,16 +33,18 @@ applied <- apply_secondary_targets(state, c(0, 1, NA), c(TRUE, TRUE, FALSE),
                                    c(1, 0, NA), c(FALSE, FALSE, TRUE))
 stopifnot(max(abs(applied - rbind(c(2/3, 0), c(0, -2/3), c(0, 0)))) < 1e-14)
 stopifnot(all(apply_secondary_targets(state, c(NA_real_, NA_real_), c(FALSE, FALSE)) == 0))
-# Normalization/scaling use population covariance and pooled JOINT cell mass.
-normalized <- fit_secondary_targets(Y, T, S_o, S_e,
-                                    normalize_covariance = TRUE, scale_cells = TRUE)
-qn <- apply_secondary_targets(normalized, Y, S_o, T, S_e)
-stopifnot(max(abs(crossprod(qn) / length(Y) - diag(2))) < 1e-13)
-stopifnot(all.equal(normalized$groups[[1]]$cell_probability, 3/8))
-# Centering/scaling is preserved through serialization.
+# Only unscaled centering is supported. The within-cell variance of this
+# binary measurement is 2/9 and each cell occupies 3/8 of the pooled rows.
+stopifnot(max(abs(crossprod(q) / length(Y) - diag(2) * (2/9) * (3/8))) < 1e-13)
+for (flag in c("normalize_covariance", "scale_cells")) {
+  transformed <- legacy
+  transformed[[flag]] <- TRUE
+  err <- tryCatch(apply_secondary_targets(transformed, Y, S_o, T, S_e), error = identity)
+  stopifnot(inherits(err, "error"), grepl("Transformed target states", conditionMessage(err)))
+}
 path <- tempfile()
-saveRDS(normalized, path)
-stopifnot(identical(qn, apply_secondary_targets(readRDS(path), Y, S_o, T, S_e)))
+saveRDS(state, path)
+stopifnot(identical(q, apply_secondary_targets(readRDS(path), Y, S_o, T, S_e)))
 unlink(path)
 
 badT <- T
@@ -83,7 +86,7 @@ observational_only_basis <- function(x) {
   cbind(value = x[[1]])
 }
 invisible(fit_secondary_targets(Y, T, S_o, S_e, basis = observational_only_basis))
-cat("PASS: target formula, overlap, missingness, support, basis rank, normalization,\n",
+cat("PASS: target formula, overlap, missingness, support, basis rank, unscaled centering,\n",
     "frozen-state application, serialization, and observational-only transformations.\n", sep = "")
 
 # Explicit polynomial bases retain the original continuous measurements.
@@ -91,10 +94,9 @@ polynomial <- fit_secondary_targets(
   Y, continuous, S_o, S_e, basis = secondary_polynomial_basis(2)
 )
 stopifnot(identical(polynomial$basis_type, "polynomial"),
-          identical(polynomial$calibration_specification$scope, "selected_moments"),
-          polynomial$calibration_specification$span_assumption_required,
-          !polynomial$calibration_specification$full_conditional_calibration_established,
-          !polynomial$normalize_covariance, !polynomial$scale_cells)
+          all(polynomial$diagnostics$calibration_scope == "selected_moments"),
+          all(polynomial$diagnostics$span_assumption_required),
+          !any(polynomial$diagnostics$full_conditional_calibration_established))
 stopifnot(max(abs(apply_secondary_targets(polynomial, Y, S_o, continuous, S_e) - qb)) < 1e-14)
 one <- apply_secondary_targets(polynomial, 0, TRUE, 1, FALSE)
 stopifnot(identical(dim(one), c(1L, 4L)))
@@ -115,10 +117,10 @@ jo <- rep(TRUE, 16)
 js <- fit_secondary_targets(jy, joint, jo, basis = secondary_joint_basis())
 jq <- apply_secondary_targets(js, jy, jo, joint)
 stopifnot(ncol(jq) == 6L, max(abs(colMeans(jq))) < 1e-14,
-          identical(js$calibration_specification$scope, "joint_category_moments"),
-          !js$calibration_specification$span_assumption_required,
-          !js$calibration_specification$population_support_coverage_verified,
-          !js$calibration_specification$full_conditional_calibration_established)
+          all(js$diagnostics$calibration_scope == "joint_category_moments"),
+          !any(js$diagnostics$span_assumption_required),
+          all(js$diagnostics$n_joint_categories_observed == 4L),
+          !any(js$diagnostics$full_conditional_calibration_established))
 for (g in js$groups) stopifnot(nrow(g$support) == 4L, length(g$target_columns) == 3L)
 # XOR has equal means by each marginal category, but differs by joint category.
 marginal <- function(x) as.matrix(x)
@@ -127,7 +129,7 @@ mq <- apply_secondary_targets(ms, jy, jo, joint)
 xor_h <- as.numeric(joint$a != joint$b)
 stopifnot(max(abs(colMeans(mq * xor_h))) < 1e-14,
           max(abs(colMeans(jq * xor_h))) > 0.01,
-          ms$calibration_specification$span_assumption_required)
+          all(ms$diagnostics$span_assumption_required))
 
 # Each Y group freezes its own support and reference category.
 unequal <- data.frame(a = c(0, 1, 2, 0, 1, 2, 0, 1, 0, 1),
@@ -144,9 +146,8 @@ invisible(expect_reason(
 invisible(expect_reason(
   apply_secondary_targets(constant_state, 0, TRUE, 1), "unseen_category"
 ))
-# No-variation groups contribute no restriction, even with normalization enabled.
-zero <- fit_secondary_targets(c(0, 0, 1, 1), c(0, 0, 1, 1), rep(TRUE, 4),
-                              normalize_covariance = TRUE, scale_cells = TRUE)
+# No-variation groups contribute no restrictions.
+zero <- fit_secondary_targets(c(0, 0, 1, 1), c(0, 0, 1, 1), rep(TRUE, 4))
 zero_q <- apply_secondary_targets(zero, c(0, 0, 1, 1), rep(TRUE, 4), c(0, 0, 1, 1))
 stopifnot(identical(dim(zero_q), c(4L, 0L)),
           all(zero$diagnostics$status == "no_secondary_variation"))
@@ -172,48 +173,56 @@ for (path in legacy_paths) {
   )))
   updated <- fit_secondary_targets(old$Y, old$secondary, old$S_o, old$S_e)
   updated_q <- apply_secondary_targets(updated, old$Y, old$S_o, old$secondary, old$S_e)
-  stopifnot(identical(old$q, updated_q), !updated$normalize_covariance, !updated$scale_cells)
+  stopifnot(identical(old$q, updated_q))
 }
-source("code/smartcards/04_empirical/04_secondary_targets.R")
-args <- parse_smartcards_secondary_target_args(c("ent_own_share", "--basis", "polynomial", "--degree", "2"))
-stopifnot(identical(args$basis$type, "polynomial"), is.null(args$threshold), is.null(args$percentile))
-args <- parse_smartcards_secondary_target_args(c("a,b", "--basis", "joint"))
-stopifnot(identical(args$secondary_vars, c("a", "b")), identical(args$basis$type, "joint_categories"))
-stopifnot(inherits(tryCatch(parse_smartcards_secondary_target_args(
-  c("a", "--basis", "polynomial", "--degree", "2", "--threshold", "0")
-), error = identity), "error"))
-cat("PASS: continuous selected moments, joint vs marginal categories, frozen supports,\n",
-    "no-variation groups, span metadata, CLI options, and existing binary artifacts.\n", sep = "")
+cat("PASS: continuous selected moments, joint and marginal categories, frozen supports,\n",
+    "no-variation groups, span metadata and existing binary artifacts.\n", sep = "")
 
-# End-to-end driver checks on a temporary fixture, without changing real results.
-task_dir <- tempfile("secondary-target-check-")
-dir.create(task_dir)
-waves <- c("Experimental: Treated (2010)", "Experimental: Untreated (2011)",
-           "Experimental: Untreated (2012)", "Observational (N/A)")
-fixture <- data.frame(
-  shrid2 = seq_len(48), clusters = paste0("m", rep(1:8, each = 6)),
-  wave = rep(waves, each = 12), Ycons = rep(rep(0:1, each = 6), 4),
-  Ylowinc = rep(rep(0:1, each = 6), 4),
-  Ymidinc = rep(rep(1:0, each = 6), 4),
-  ent_own_share = rep((0:5)/5, 8), category = rep(c("a", "b", "c"), 16)
-)
-fixture_path <- file.path(task_dir, "input.csv")
-utils::write.csv(fixture, fixture_path, row.names = FALSE)
-for (args in list(
-  c("ent_own_share", "--threshold", "0"),
-  c("ent_own_share", "--basis", "polynomial", "--degree", "2"),
-  c("category", "--basis", "joint")
-)) {
-  invisible(capture.output(run <- suppressMessages(run_smartcards_secondary_targets(
-    args, input_csv = fixture_path, output_dir = file.path(task_dir, "targets")
-  ))))
-  stopifnot(length(run$paths) == 6L, all(run$diagnostics$max_abs_mean_q < 1e-12),
-            !any(run$diagnostics$full_conditional_calibration_established))
-  for (path in run$paths) {
-    artifact <- readRDS(path)
-    stopifnot(!artifact$state$normalize_covariance, !artifact$state$scale_cells,
-              all(artifact$q[!artifact$S_o, , drop = FALSE] == 0))
+# The standalone CLI is separate from the estimator.
+driver <- "code/smartcards/04_empirical/04_secondary_targets.R"
+if (file.exists(driver)) {
+  source(driver)
+  args <- parse_smartcards_secondary_target_args(c("ent_own_share", "--basis", "polynomial", "--degree", "2"))
+  stopifnot(identical(args$basis$type, "polynomial"), is.null(args$threshold), is.null(args$percentile))
+  args <- parse_smartcards_secondary_target_args(c("a,b", "--basis", "joint"))
+  stopifnot(identical(args$secondary_vars, c("a", "b")), identical(args$basis$type, "joint_categories"))
+  stopifnot(inherits(tryCatch(parse_smartcards_secondary_target_args(
+    c("a", "--basis", "polynomial", "--degree", "2", "--threshold", "0")
+  ), error = identity), "error"))
+
+  # End-to-end driver checks on a temporary fixture, without changing real results.
+  task_dir <- tempfile("secondary-target-check-")
+  dir.create(task_dir)
+  waves <- c("Experimental: Treated (2010)", "Experimental: Untreated (2011)",
+             "Experimental: Untreated (2012)", "Observational (N/A)")
+  fixture <- data.frame(
+    shrid2 = seq_len(48), clusters = paste0("m", rep(1:8, each = 6)),
+    wave = rep(waves, each = 12), Ycons = rep(rep(0:1, each = 6), 4),
+    Ylowinc = rep(rep(0:1, each = 6), 4),
+    Ymidinc = rep(rep(1:0, each = 6), 4),
+    ent_own_share = rep((0:5)/5, 8), category = rep(c("a", "b", "c"), 16)
+  )
+  fixture_path <- file.path(task_dir, "input.csv")
+  utils::write.csv(fixture, fixture_path, row.names = FALSE)
+  for (args in list(
+    c("ent_own_share", "--threshold", "0"),
+    c("ent_own_share", "--basis", "polynomial", "--degree", "2"),
+    c("category", "--basis", "joint")
+  )) {
+    invisible(capture.output(run <- suppressMessages(run_smartcards_secondary_targets(
+      args, input_csv = fixture_path, output_dir = file.path(task_dir, "targets")
+    ))))
+    stopifnot(length(run$paths) == 6L, all(run$diagnostics$max_abs_mean_q < 1e-12),
+              !any(run$diagnostics$full_conditional_calibration_established))
+    for (path in run$paths) {
+      artifact <- readRDS(path)
+      stopifnot(identical(artifact$q, apply_secondary_targets(
+                  artifact$state, artifact$Y, artifact$S_o, artifact$secondary, artifact$S_e)),
+                all(artifact$q[!artifact$S_o, , drop = FALSE] == 0))
+    }
   }
+  unlink(task_dir, recursive = TRUE)
+  cat("PASS: binary, polynomial and joint-category driver runs on temporary data.\n")
+} else {
+  message("Standalone CLI fixture unavailable because ", driver, " is absent.")
 }
-unlink(task_dir, recursive = TRUE)
-cat("PASS: binary, polynomial and joint-category driver runs on temporary data.\n")

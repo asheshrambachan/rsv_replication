@@ -6,8 +6,8 @@
 #   - SHRUG subdistrict location table (shrid2 identifiers)
 #   - SECC consumption and income data (poverty outcomes)
 #
-# Villages with fewer than 100 residents (tot_p < 100) are dropped. Poverty
-# outcomes are binarised: Ycons flags the bottom consumption quartile;
+# Villages with fewer than 100 residents (tot_p < 100) are dropped.
+# Ycons_quartile ranges from 1 to 4 and Ycons flags the bottom quartile.
 # Ylowinc/Ymidinc flag zero income-share at each threshold.
 #
 # Output: data/interim/smartcards/base_data.Rds
@@ -203,11 +203,12 @@ for (source_name in names(measurement_tables)) {
 secc <- full_join(secc_cons, secc_income, by = "shrid2")
 
 # -----------------------------------------------------------------------------
-# 4. Merge and Binarise Outcomes
+# 4. Merge and Define Outcomes
 #
 # Inner-join on subdistrict names (SHRUG x study data), then left-join welfare.
 # Villages with < 100 residents are too small for reliable welfare estimates.
-# Ycons = 1 flags the bottom consumption quartile (poorest 25%).
+# Fix quartiles before matching imagery or restricting the observational sample.
+# A value equal to a cutoff belongs to the lower quartile.
 # Ylowinc/Ymidinc = 1 flag zero income-share at their respective thresholds.
 # -----------------------------------------------------------------------------
 
@@ -216,11 +217,13 @@ base_data <- shrug_loc %>%
   left_join(secc, by = "shrid2") %>%
   filter(tot_p >= 100) %>%
   mutate(
-    Ycons   = as.integer(Ycons_raw   <= quantile(Ycons_raw, 0.25, na.rm = TRUE)),
+    Ycons_quartile = cut(Ycons_raw, quantile(Ycons_raw, 0:4 / 4, na.rm = TRUE),
+                         include.lowest = TRUE, labels = FALSE),
+    Ycons   = as.integer(Ycons_quartile == 1L),
     Ylowinc = as.integer(Ylowinc_raw == 0),
     Ymidinc = as.integer(Ymidinc_raw == 0)
   ) %>%
-  select(-ends_with("_raw"))
+  select(-Ylowinc_raw, -Ymidinc_raw)
 
 # Add measurements without restricting the established analysis sample.
 base_data <- base_data %>%
