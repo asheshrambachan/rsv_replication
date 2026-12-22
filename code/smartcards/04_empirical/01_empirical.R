@@ -4,7 +4,8 @@
 # Fits the RSV estimator and an OLS benchmark for each outcome (Ycons,
 # Ylowinc, Ymidinc). Reports two variants of RSV: efficient weights and simple
 # (naive) weights — the simple-weights estimate reuses the same fitted random
-# forests without refitting. Standard errors are clustered score bootstrap.
+# forests without refitting. Only the benchmark sees outcomes for all three
+# randomized waves. Both estimators use the same whole-mandal bootstrap draws.
 #
 # Runs twice:
 #   full        — all villages in the analysis sample
@@ -23,9 +24,13 @@ suppressPackageStartupMessages({
 })
 for (f in list.files("R", pattern = "\\.R$", full.names = TRUE)) source(f)
 
+# Allow small test runs with separate inputs and output directories.
+settings <- getOption("smartcards.empirical.settings", list())
+input_csv <- settings$input_csv %||% "data/clean/smartcards/data.csv"
+interim_dir <- settings$interim_dir %||% "data/interim/smartcards/empirical"
 Y_vars <- c("Ycons", "Ylowinc", "Ymidinc")
-B      <- 1000L
-cores  <- min(detectCores() - 1, 100L)
+B      <- settings$B %||% 1000L
+cores  <- settings$num.threads %||% max(1L, min(detectCores() - 1L, 100L), na.rm = TRUE)
 seed   <- 42L
 
 
@@ -33,10 +38,38 @@ seed   <- 42L
 # Estimation
 # =============================================================================
 
+run_benchmark <- function(Y_var, df, B, seed) {
+  # The oracle observes village outcomes in the treated, buffer and late waves.
+  # Keep full row indices so RSV and OLS resample exactly the same mandals.
+  experimental <- df$S %in% c("e", "both")
+  D <- df$D
+  Y <- df[[Y_var]]
+  if (!all(Y[experimental] %in% 0:1) || !setequal(D[experimental], 0:1)) {
+    stop("The benchmark requires unmasked ", Y_var, " and both experimental arms.")
+  }
+  bench_data <- data.frame(D = D, clusters = df$clusters)
+  bench_data[[Y_var]] <- Y
+  # Avoid serializing the entire imagery data through fixest's call environment.
+  fit <- feols(as.formula(paste0(Y_var, " ~ D")),
+               data = bench_data[experimental, , drop = FALSE],
+               cluster = ~clusters, notes = FALSE, lean = TRUE)
+
+  # With binary D and an intercept, the OLS slope is the difference in means.
+  plan <- .bootstrap_resampling_plan(nrow(df), df$clusters)
+  draws <- vapply(seq_len(B), function(b) {
+    set.seed(seed + b)
+    rows <- .draw_bootstrap_rows(plan)
+    i <- rows[experimental[rows]]
+    mean(Y[i[D[i] == 1]]) - mean(Y[i[D[i] == 0]])
+  }, numeric(1))
+  list(fit = fit, draws = draws)
+}
+
 run_outcome <- function(Y_var, df) {
-  # Y is already masked to NA for experimental-only rows in the data prep step;
-  # S_e and S_o are derived from missingness patterns rather than a wave column.
-  Y        <- df[[Y_var]]
+  # Keep df unmasked for the oracle. RSV sees Y only for buffer and non-study
+  # villages, and sees D only for villages in the three randomized waves.
+  benchmark <- run_benchmark(Y_var, df, B, seed)
+  Y        <- if_else(df$S %in% c("both", "o"), df[[Y_var]], NA_real_)
   y_levels <- sort(unique(na.omit(Y)))
   yK       <- y_levels[1]   # reference outcome level (dropped from multiclass model)
   D        <- df$D
@@ -46,7 +79,8 @@ run_outcome <- function(Y_var, df) {
   clusters <- df$clusters   # geographic clusters for cluster-robust bootstrap
 
   # Fit RSV (efficient + naive weights; stores predictions in fit$data)
-  rf_spec <- list(model = "rf", num.trees = 1000, min.node.size = 20, max.depth = 10, verbose = FALSE)
+  rf_spec <- list(model = "rf", num.trees = settings$num.trees %||% 1000L,
+                  min.node.size = 20, max.depth = 10, verbose = FALSE)
   models  <- list(Y = rf_spec, D = rf_spec, S_e = rf_spec, S_o = rf_spec)
   fit <- rsv(Y = Y, D = D, S_e = S_e, S_o = S_o, R = R,
              y_levels = y_levels, yK = yK, models = models,
@@ -56,30 +90,9 @@ run_outcome <- function(Y_var, df) {
   fit <- add_se(fit, clusters = clusters, method = "score_bootstrap",
                 B = B, seed = seed, num.threads = cores)
 
-  # Benchmark point estimate
-  fit_benchmark <- feols(
-    fml     = as.formula(paste0(Y_var, " ~ D")),
-    data    = df,
-    cluster = ~clusters,
-    notes   = FALSE
-  )
-  bench_coef <- coef(fit_benchmark)[["D"]]
-  
-  # Benchmark bootstrap: replay the same seeds as add_se so cluster samples
-  # are identical to those used for RSV → paired draws → valid diff_se
-  unique_clusters <- unique(clusters)
-  bench_formula   <- as.formula(paste0(Y_var, " ~ D"))
-  bench_draws <- vapply(seq_len(B), function(b) {
-    set.seed(seed + b)
-    idx_b <- unlist(lapply(
-      sample(unique_clusters, length(unique_clusters), replace = TRUE),
-      function(cl) which(clusters == cl)
-    ))
-    lm(bench_formula, data = df[idx_b, , drop = FALSE])$coefficients[["D"]]
-  }, numeric(1))
-
-  bench_se <- sd(bench_draws, na.rm = TRUE)
-  diff_se  <- sd(bench_draws - fit$bootstrap$tau_draws, na.rm = TRUE)
+  bench_coef <- coef(benchmark$fit)[["D"]]
+  bench_se <- sd(benchmark$draws, na.rm = TRUE)
+  diff_se  <- sd(benchmark$draws - fit$bootstrap$tau_draws, na.rm = TRUE)
 
   result <- data.frame(
     Y_var             = Y_var,
@@ -98,11 +111,11 @@ run_outcome <- function(Y_var, df) {
     B                 = B
   )
 
-  list(fit = fit, fit_benchmark = fit_benchmark, result = result)
+  list(fit = fit, fit_benchmark = benchmark$fit, result = result)
 }
 
 
-data <- fread("data/clean/smartcards/data.csv") %>%
+data <- fread(input_csv) %>%
   mutate(
     S = case_when(
       wave == "Experimental: Treated (2010)"   ~ "e",
@@ -110,15 +123,12 @@ data <- fread("data/clean/smartcards/data.csv") %>%
       wave == "Experimental: Untreated (2012)" ~ "e",
       wave == "Observational (N/A)"            ~ "o"
     ),
-    D = if_else(S %in% c("both", "e"), D, NA_real_),
-    Ycons   = if_else(S %in% c("both", "o"), Ycons,   NA_real_),
-    Ylowinc = if_else(S %in% c("both", "o"), Ylowinc, NA_real_),
-    Ymidinc = if_else(S %in% c("both", "o"), Ymidinc, NA_real_)
+    D = if_else(S %in% c("both", "e"), D, NA_real_)
   ) %>%
   filter(!is.na(S))
 
 # Main estimates on the full analysis sample
-out_dir <- "data/interim/smartcards/empirical/full"
+out_dir <- file.path(interim_dir, "full")
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 results <- list()
 for (Y_var in Y_vars) {
@@ -129,7 +139,7 @@ for (Y_var in Y_vars) {
 }
 
 # Robustness: exclude villages within 20 km of a treated unit (spillover check)
-out_dir <- "data/interim/smartcards/empirical/nospillover"
+out_dir <- file.path(interim_dir, "nospillover")
 dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
 
 data_nospillover <- data %>%
