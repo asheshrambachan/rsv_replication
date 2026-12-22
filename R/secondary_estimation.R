@@ -1,5 +1,5 @@
-# Full-sample RSV with secondary-outcome calibration (discrete numeric Y, no X).
-# Prediction models use R only. q is centered within observational Y groups.
+# Secondary-outcome calibration for discrete numeric Y and optional discrete X.
+# Predictions use (X,R). q is centered within observational (X,Y) groups.
 # Finite bases impose selected moments; population calibration also needs the
 # manuscript's specification/support assumptions. No whitening or cell scaling.
 
@@ -155,24 +155,120 @@ fit_secondary_variance <- function(R, squared_residual, rf_spec, seed, num_threa
                       else "Undefined effect or separation")
 }
 
+# Calibration and the primary moment system are both conditional on X.
+# Keep the conditional estimates for the variance regression. Average effects,
+# never moment matrices, to obtain the marginal probability contrasts.
+.secondary_stratified_stage <- function(H, q, g, v, calibrated, deltas, df, state,
+                                        indices, shares, yK) {
+  pieces <- adjustments <- vector("list", length(indices))
+  for (s in seq_along(indices)) {
+    rows <- indices[[s]]
+    h <- if (is.matrix(H)) H[rows, , drop = FALSE] else H[rows]
+    if (calibrated) {
+      # A secondary measurement may be constant in some (X,Y) cells only.
+      active <- colSums(abs(q[rows, , drop = FALSE])) > 0
+      a <- calibrate_secondary(q[rows, active, drop = FALSE],
+                               g[rows, active, drop = FALSE], h,
+                               if (length(v) == 1L) v else v[rows])
+      h <- a$H
+      if (is.matrix(H)) H[rows, ] <- h else H[rows] <- h
+      adjustments[[s]] <- a
+    }
+    pieces[[s]] <- compute_secondary_effect(h, deltas[rows, , drop = FALSE],
+                                             df$S_o[rows], state$y_levels, yK)
+  }
+  field <- function(key) vapply(pieces, "[[", numeric(1), key)
+  params <- do.call(rbind, lapply(pieces, "[[", "theta"))
+  theta <- as.data.frame(as.list(drop(crossprod(shares, as.matrix(params)))),
+                         check.names = FALSE)
+  names(theta) <- names(params)
+  # Numerator and relevance are marginal diagnostics. Their ratio generally
+  # differs from the average effect. Report the weakest stratum's separation.
+  by_x <- cbind(state$strata, data.frame(weight = shares, tau = field("tau"),
+    numerator = field("numerator"), denominator = field("denominator"),
+    separation = field("standardized_relevance")))
+  correction <- NULL
+  if (calibrated) {
+    by_x$balance <- vapply(adjustments, "[[", numeric(1), "balance")
+    by_x$M_condition <- vapply(adjustments, "[[", numeric(1), "condition")
+    condition <- by_x$M_condition[!is.na(by_x$M_condition)]
+    correction <- list(H = H, balance = max(by_x$balance), by_x = adjustments,
+                       condition = if (length(condition)) max(condition) else NA_real_)
+  }
+  effect <- list(theta = theta, theta_by_x = cbind(state$strata, params), by_x = by_x,
+                 tau = sum(shares * by_x$tau), numerator = sum(shares * by_x$numerator),
+                 denominator = sum(shares * by_x$denominator),
+                 standardized_relevance = min(by_x$separation),
+                 N = lapply(pieces, "[[", "N"), J = lapply(pieces, "[[", "J"))
+  list(H = H, effect = effect, correction = correction)
+}
+
+# A lost joint category can change the reference even if the number of
+# columns stays the same. Never pair such a target with the wrong prediction.
+.secondary_check_support <- function(state, reference) {
+  if (is.null(reference)) return(invisible(NULL))
+  if (!identical(state$strata, reference$strata)) stop("X strata changed or are missing.")
+  if (!is.null(state$strata) &&
+      !identical(state$diagnostics$basis_dimension, reference$diagnostics$basis_dimension)) {
+    stop("Secondary variation changed within an (X,Y) cell.")
+  }
+  if (state$basis_type == "joint_categories" &&
+      !identical(lapply(state$groups, "[[", "support"), lapply(reference$groups, "[[", "support"))) {
+    stop("Joint secondary category support changed.")
+  }
+}
+
+.secondary_check_cells <- function(id, Y, D, S_o, S_e, y_levels, label) {
+  check <- function(role, value, level, name) {
+    missing <- which(tabulate(id[role & value == level], nbins = max(id)) == 0L)
+    if (length(missing)) stop("Missing ", name, "=", level, " in ", label,
+                              " for X stratum ", paste(missing, collapse = ", "))
+  }
+  for (y in y_levels) check(S_o, Y, y, "observational Y")
+  for (d in 0:1) check(S_e, D, d, "experimental D")
+}
+
 # Rebuild the same pooled score system for full-sample fits, cross-fits and
 # bootstrap draws. CV uses ordinary RSV's shared variance weights for each pair.
 .secondary_evaluate_predictions <- function(df, secondary, g, secondary_basis,
     raw_sigma = NULL, sigma2.quantile = 0.01, sigma2.lower = NULL,
     target_names = colnames(g), y_levels = c(0, 1), yK = y_levels[1L],
-    cv_theta_init = NULL, raw_without = NULL) {
-  state <- fit_secondary_targets(df$Y, secondary, df$S_o, df$S_e,
-                                 y_levels = y_levels, basis = secondary_basis)
-  fitted_q <- apply_secondary_targets(state, df$Y, df$S_o, secondary, df$S_e)
-  # A constant bootstrap group retains its original zero target columns.
-  if (any(!colnames(fitted_q) %in% target_names) ||
-      !identical(colnames(g), target_names)) stop("Calibration target coordinates changed.")
-  q <- matrix(0, nrow(df), length(target_names), dimnames = list(NULL, target_names))
-  q[, colnames(fitted_q)] <- fitted_q
-  counts <- compute_counts(df, y_levels, character())
-  deltas <- compute_deltas(df, y_levels, yK, use_pred = FALSE, counts = counts)
-  if (any(!is.finite(as.matrix(deltas)))) stop("Absent outcome/treatment cell or nonfinite deltas.")
-  H0 <- compute_H(df, y_levels = y_levels, yK = yK, X_cols = character(),
+    cv_theta_init = NULL, raw_without = NULL, X_cols = character(),
+    reference_state = NULL) {
+  X <- if (length(X_cols)) df[X_cols]
+  # A draw that loses a secondary category can still estimate ordinary RSV.
+  # Losing a primary cell, treatment arm or entire X group invalidates both.
+  if (length(X_cols)) {
+    strata <- reference_state$strata %||% .secondary_joint_support(X)
+    id <- .secondary_x_index(X, strata)
+    indices <- split(seq_along(id), factor(id, levels = seq_len(nrow(strata))))
+    if (any(!lengths(indices))) stop("X strata changed or are missing.")
+    shares <- .experimental_shares(df$S_e, id, length(indices))
+  }
+  target_error <- tryCatch({
+    state <- fit_secondary_targets(df$Y, secondary, df$S_o, df$S_e,
+                                   y_levels = y_levels, basis = secondary_basis, X = X)
+    .secondary_check_support(state, reference_state)
+    fitted_q <- apply_secondary_targets(state, df$Y, df$S_o, secondary, df$S_e, X = X)
+    if (any(!colnames(fitted_q) %in% target_names) ||
+        !identical(colnames(g), target_names)) stop("Calibration target coordinates changed.")
+    q <- matrix(0, nrow(df), length(target_names), dimnames = list(NULL, target_names))
+    q[, colnames(fitted_q)] <- fitted_q
+    NULL
+  }, error = function(e) {
+    if (is.null(reference_state)) stop(e)
+    conditionMessage(e)
+  })
+  if (!is.null(target_error)) {
+    state <- reference_state
+    q <- NULL
+  }
+  counts <- compute_counts(df, y_levels, X_cols)
+  deltas <- compute_deltas(df, y_levels, yK, X_cols, use_pred = FALSE, counts = counts)
+  if (any(!is.finite(as.matrix(deltas[setdiff(names(deltas), X_cols)])))) {
+    stop("Absent outcome/treatment cell or nonfinite deltas.")
+  }
+  H0 <- compute_H(df, y_levels = y_levels, yK = yK, X_cols = X_cols,
                   sigma2 = 1, counts = counts)
   H0 <- if (ncol(H0) == 1L) H0[[1L]] else as.matrix(H0)
   cv <- !is.null(cv_theta_init)
@@ -212,13 +308,23 @@ fit_secondary_variance <- function(R, squared_residual, rf_spec, seed, num_threa
       }
       H <- H0 / v
       correction <- NULL
-      if (startsWith(stage, "calibrated_")) {
-        correction <- calibrate_secondary(q, g, H, v)
-        H <- correction$H
-        calibrations[[stage]] <- correction
+      calibrated <- startsWith(stage, "calibrated_")
+      if (calibrated && !is.null(target_error)) stop(target_error)
+      if (length(X_cols)) {
+        ans <- .secondary_stratified_stage(H, q, g, v, calibrated, deltas, df,
+                                           state, indices, shares, yK)
+        H <- ans$H
+        correction <- ans$correction
+        effect <- ans$effect
+      } else {
+        if (calibrated) {
+          correction <- calibrate_secondary(q, g, H, v)
+          H <- correction$H
+        }
+        effect <- compute_secondary_effect(H, deltas, df$S_o, y_levels, yK)
       }
+      if (calibrated) calibrations[[stage]] <- correction
       weights[[stage]] <- H
-      effect <- compute_secondary_effect(H, deltas, df$S_o, y_levels, yK)
       effects[[stage]] <- effect
       .secondary_score_row(stage, H, effect, correction,
                            if (weighted) lower else NA_real_, if (weighted) floored else NA_real_)
@@ -240,7 +346,9 @@ fit_secondary_variance <- function(R, squared_residual, rf_spec, seed, num_threa
 #' Set y_levels to the numeric support of Y. yK defaults to its first level.
 #' With K > 2, weights[[stage]] has K-1 columns and effects[[stage]] stores
 #' the probability effects (theta) and raw moment system (N, J). tau is the
-#' mean effect in the supplied outcome units. No baseline X is supported.
+#' mean effect in the supplied outcome units. With discrete X, fit forests
+#' on (X,R) and solve separately for each X. Average the stratum effects
+#' using the distribution of X among experimental observations.
 #' secondary_basis is a fixed numeric transformation or a specification
 #' accepted by fit_secondary_targets().
 #' compare_without adds ordinary, regression-weighted RSV on the same rows.
@@ -267,6 +375,9 @@ rsv_secondary <- function(Y, D, S_e, S_o, R, secondary, models,
   Y[!S_o] <- NA_real_
   D[!S_e] <- NA_real_
   R <- validate_R(R, length(Y))
+  X <- .secondary_X(roles$X, length(Y), R)
+  X_cols <- if (is.null(X)) character() else names(X)
+  XR <- if (is.null(X)) R else cbind(X, R)
   if (!is.numeric(R) || any(!is.finite(R))) stop("R must contain finite numeric predictors.")
   .secondary_variance_floor(1, sigma2.quantile, sigma2.lower)
   specs <- resolve_models(models)
@@ -279,10 +390,14 @@ rsv_secondary <- function(Y, D, S_e, S_o, R, secondary, models,
   secondary <- as.data.frame(secondary)
   if (nrow(secondary) != length(Y)) stop("secondary must have one row per observation.")
   secondary[!S_o, ] <- NA
-  state <- fit_secondary_targets(Y, secondary, S_o, S_e, y_levels, basis = secondary_basis)
-  q <- apply_secondary_targets(state, Y, S_o, secondary, S_e)
+  state <- fit_secondary_targets(Y, secondary, S_o, S_e, y_levels, basis = secondary_basis, X = X)
+  if (length(X_cols)) {
+    .secondary_check_cells(.secondary_x_index(X, state$strata), Y, D, S_o, S_e,
+                           y_levels, "full sample")
+  }
+  q <- apply_secondary_targets(state, Y, S_o, secondary, S_e, X = X)
   initial <- fit_all_models(R_train = R, Y = Y, D = D, S_e = S_e, S_o = S_o,
-                            R_test = R, X_cols = character(0), y_levels = y_levels,
+                            R_test = R, X_train = X, X_test = X, X_cols = X_cols, y_levels = y_levels,
                             yK = yK, models = specs, seed = seed,
                             num.threads = num.threads, keep_fits = TRUE)
   df <- initial$training_data
@@ -290,21 +405,22 @@ rsv_secondary <- function(Y, D, S_e, S_o, R, secondary, models,
   fits <- list()
   for (j in seq_len(ncol(q))) {
     if (length(unique(q[, j])) < 2L) stop("Target has no variation: ", colnames(q)[j])
-    fit <- fit_secondary_regression(R, q[, j], q_model,
+    fit <- fit_secondary_regression(XR, q[, j], q_model,
                                     if (is.null(seed)) NULL else seed + 3L + j, num.threads)
     g[, j] <- fit$predictions
     if (keep_fits) fits[[colnames(q)[j]]] <- fit$model
   }
   evaluated <- .secondary_evaluate_predictions(df, secondary, g, secondary_basis,
-                                                 y_levels = y_levels, yK = yK)
+                                                 y_levels = y_levels, yK = yK,
+                                                 X_cols = X_cols)
   variance_error <- evaluated$results$status[2]
   raw_sigma <- NULL
   variance_fit <- NULL
   if (variance_error == "ok") {
     variance_error <- tryCatch({
-      theta0 <- evaluated$effects$calibrated_unit$theta
-      residual2 <- .squared_full_residual(df, theta0, y_levels, yK, character())
-      variance_fit <- fit_secondary_variance(R, residual2, sigma2_model,
+      e <- evaluated$effects$calibrated_unit
+      residual2 <- .squared_full_residual(df, e$theta_by_x %||% e$theta, y_levels, yK, X_cols)
+      variance_fit <- fit_secondary_variance(XR, residual2, sigma2_model,
         if (is.null(seed)) NULL else seed + 5L, num.threads,
         sigma2.quantile = sigma2.quantile, sigma2.lower = sigma2.lower)
       raw_sigma <- variance_fit$raw
@@ -313,10 +429,11 @@ rsv_secondary <- function(Y, D, S_e, S_o, R, secondary, models,
   }
   raw_without <- NULL
   if (compare_without) {
-    theta <- evaluated$effects$uncalibrated_unit$theta
+    e <- evaluated$effects$uncalibrated_unit
+    theta <- e$theta_by_x %||% e$theta
     if (is.null(theta)) stop("Uncalibrated unit estimation failed.")
-    residual2 <- .squared_full_residual(df, theta, y_levels, yK, character())
-    without <- fit_secondary_variance(R, residual2, sigma2_model,
+    residual2 <- .squared_full_residual(df, theta, y_levels, yK, X_cols)
+    without <- fit_secondary_variance(XR, residual2, sigma2_model,
       if (is.null(seed)) NULL else seed + 5L, num.threads,
       sigma2.quantile = sigma2.quantile, sigma2.lower = sigma2.lower)
     raw_without <- without$raw
@@ -325,7 +442,7 @@ rsv_secondary <- function(Y, D, S_e, S_o, R, secondary, models,
     evaluated <- .secondary_evaluate_predictions(df, secondary, g, secondary_basis,
                                                  raw_sigma, sigma2.quantile, sigma2.lower,
                                                  y_levels = y_levels, yK = yK,
-                                                 raw_without = raw_without)
+                                                 raw_without = raw_without, X_cols = X_cols)
   }
   if (is.null(raw_sigma)) {
     evaluated$results$status[3] <- paste("Variance update unavailable:", variance_error)
@@ -333,6 +450,7 @@ rsv_secondary <- function(Y, D, S_e, S_o, R, secondary, models,
   final <- evaluated$results[3, ]
   result <- c(evaluated, list(
     coefficients = final$tau, relevance = final$denominator, data = df,
+    X = X, X_cols = X_cols,
     secondary = secondary, g = g, raw_sigma = raw_sigma,
     secondary_basis = secondary_basis, models = c(specs, list(q = q_model, sigma2 = sigma2_model)),
     sigma2.quantile = sigma2.quantile, sigma2.lower = sigma2.lower,
@@ -358,7 +476,8 @@ recalibrate_secondary <- function(object, sigma2.quantile = object$sigma2.quanti
     object$g, object$secondary_basis, object$raw_sigma,
     sigma2.quantile, sigma2.lower, colnames(object$q),
     object$state$y_levels, object$yK %||% object$state$y_levels[1L],
-    raw_without = object$raw_without)
+    raw_without = object$raw_without, X_cols = object$X_cols %||% character(),
+    reference_state = object$state)
   object[names(evaluated)] <- evaluated
   object$sigma2.quantile <- sigma2.quantile
   object$sigma2.lower <- sigma2.lower

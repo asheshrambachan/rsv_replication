@@ -5,6 +5,8 @@
 # options(rsv.secondary.consumption.settings = list(num.trees = 50L, B = 20L))
 # The four-bin run also fits binary Ycons on the same villages and compares
 # effects on Q1 membership. Set output_dir = NULL for an in-memory run.
+# Optional covariates is a data frame keyed by shrid2. The remaining columns
+# define discrete strata. Average within-stratum effects over experimental villages.
 discrete_consumption_experiment <- local({
   for (f in list.files("R", pattern = "\\.R$", full.names = TRUE)) source(f, local = TRUE)
   cfg <- utils::modifyList(list(bins = 4L, num.trees = 1000L, B = 1000L,
@@ -43,6 +45,20 @@ discrete_consumption_experiment <- local({
     (!is.finite(df$Ycons_raw) | df$Ycons_raw < 0 |
      !is.finite(df$ec13_emp_all) | df$ec13_emp_all < 0)
   df <- df[!excluded, , drop = FALSE]
+  X <- NULL
+  if (!is.null(cfg$covariates)) {
+    lookup <- as.data.frame(cfg$covariates)
+    if (!"shrid2" %in% names(lookup) || anyNA(lookup$shrid2) || anyDuplicated(lookup$shrid2)) {
+      stop("Covariates require a unique, nonmissing shrid2 key.")
+    }
+    idx <- match(df$shrid2, lookup$shrid2)
+    if (anyNA(idx)) stop("Missing covariate keys. The common sample cannot change.")
+    X <- .secondary_X(lookup[idx, setdiff(names(lookup), "shrid2"), drop = FALSE], nrow(df))
+    cat("Conditioning on", names(X), "with experimental stratum weights.\n")
+    if (identical(cfg$output_dir, "figures/smartcards/discrete_consumption")) {
+      cfg$output_dir <- file.path(cfg$output_dir, paste(names(X), collapse = "_"))
+    }
+  }
   S_e <- df$wave %in% waves[1:3]
   S_o <- df$wave %in% waves[c(2, 4)]
   consumption <- df$Ycons_raw[S_o]
@@ -83,22 +99,30 @@ discrete_consumption_experiment <- local({
   R <- as.matrix(df[imagery])
   # Share the sample, masking, RF settings and mandal draws across both fits.
   # Each outcome encoding learns its own predictions and variance weights.
-  fit_outcome <- function(observed_y, levels) {
+  fit_outcome <- function(observed_y, levels, tag) {
     Y <- rep(NA_real_, nrow(df))
     Y[S_o] <- observed_y
     model <- rsv_secondary(Y, df$D, S_e, S_o, R,
       secondary = df["ec13_emp_all"], secondary_basis = employment_basis,
       models = models, y_levels = levels, seed = cfg$seed, num.threads = cfg$num.threads,
-      compare_without = TRUE)
-    add_se(model, B = cfg$B, clusters = df$clusters, strata = NULL,
-           level = cfg$level, seed = cfg$seed, by_level = TRUE)
+      compare_without = TRUE, X = X)
+    if (!is.null(cfg$checkpoint_dir)) {
+      dir.create(cfg$checkpoint_dir, recursive = TRUE, showWarnings = FALSE)
+      path <- file.path(cfg$checkpoint_dir, paste0(tag, ".Rds"))
+      saveRDS(model, path)
+      cat("Saved point estimates to", path, "\n")
+    }
+    model <- add_se(model, B = cfg$B, clusters = df$clusters, strata = NULL,
+                    level = cfg$level, seed = cfg$seed, by_level = TRUE)
+    if (!is.null(cfg$checkpoint_dir)) saveRDS(model, path)
+    model
   }
   binary_fit <- if (k == 4L) {
     cat("Fitting binary Ycons (1 = lowest quartile)\n")
-    fit_outcome(df$Ycons[S_o], c(0, 1))
+    fit_outcome(df$Ycons[S_o], c(0, 1), "binary")
   }
   cat("Fitting discrete consumption with", k, "bins\n")
-  fit <- fit_outcome(scores[bin], scores)
+  fit <- fit_outcome(scores[bin], scores, paste0(k, "_bins"))
   print(fit$results, row.names = FALSE)
   summary <- cbind(fit$results[c("stage", "tau", "status")],
                    fit$inference[c("se", "ci_lower", "ci_upper", "failed_draws")])
@@ -108,21 +132,27 @@ discrete_consumption_experiment <- local({
   print(summary, row.names = FALSE)
 
   # Only the benchmark uses experimental-only outcomes for estimation.
-  # Apply the same categories and scores as RSV, with no district adjustment.
+  # Apply the same categories, scores and stratum weights as RSV.
   if (any(!is.finite(df$Ycons_raw[S_e]) | df$Ycons_raw[S_e] < 0)) {
     stop("The experimental benchmark requires valid consumption for each retained experimental village.")
   }
   experimental_bin <- rep(NA_integer_, nrow(df))
   experimental_bin[S_e] <- if (k == 4L) df$Ycons_quartile[S_e] else
     cut(df$Ycons_raw[S_e], c(-Inf, breaks[2:k], Inf), labels = FALSE)
-  difference <- function(rows) {
-    i <- rows[S_e[rows]]
+  stratum <- if (!is.null(X)) .secondary_x_index(X, fit$state$strata)
+  arm_difference <- function(i) {
     shares <- function(arm) {
       arm_bins <- experimental_bin[i[df$D[i] == arm]]
       if (!length(arm_bins)) return(rep(NA_real_, k))
       tabulate(arm_bins, nbins = k) / length(arm_bins)
     }
     shares(1) - shares(0)
+  }
+  difference <- function(rows) {
+    i <- rows[S_e[rows]]
+    if (is.null(X)) return(arm_difference(i))
+    cells <- split(i, factor(stratum[i], levels = seq_len(nrow(fit$state$strata))))
+    drop(vapply(cells, arm_difference, numeric(k)) %*% (lengths(cells) / length(i)))
   }
   point <- difference(seq_len(nrow(df)))
   sample_rows <- .secondary_cluster_sampler(fit$bootstrap$clusters, fit$bootstrap$strata)

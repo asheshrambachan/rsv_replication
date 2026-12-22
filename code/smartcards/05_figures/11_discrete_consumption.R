@@ -22,6 +22,12 @@ discrete_consumption_figures <- function(aggregate, by_bin, bins, cfg, q1_compar
   ci <- paste0(format(100 * cfg$level), "%")
   note <- sprintf("%s pointwise confidence intervals from %s whole-mandal bootstrap draws. Cutoffs, bin means and predictions held fixed.",
                   ci, format(cfg$B, big.mark = ","))
+  if (!is.null(cfg$covariates)) {
+    label <- if (is.null(cfg$x_label)) paste(setdiff(names(cfg$covariates), "shrid2"),
+                                             collapse = ", ") else cfg$x_label
+    x_note <- paste0("Adjusted for ", label, ". Stratum weights use experimental village shares.")
+    note <- paste(x_note, note, sep = "\n")
+  }
   if (any(!is.finite(c(aggregate$ci_lower, by_bin$ci_lower)))) {
     note <- paste(note, "\nIntervals are withheld for failed estimates or draws. See the results tables.")
   }
@@ -101,6 +107,7 @@ discrete_consumption_figures <- function(aggregate, by_bin, bins, cfg, q1_compar
       "", "The last row gives the difference between the two Q1 estimates.",
       sprintf("Both fits use the same villages and %s paired whole-mandal bootstrap draws. The intervals hold cutoffs and fitted predictions fixed.",
               format(cfg$B, big.mark = ",")))
+    if (!is.null(cfg$covariates)) markdown <- append(markdown, c("", x_note), after = 1L)
     cat("\n", paste(markdown, collapse = "\n"), "\n", sep = "")
 
     points <- values[values$model %in% c("Benchmark", "Binary", "Four bins"), ]

@@ -1,4 +1,4 @@
-# Cross-fitted secondary calibration for discrete numeric primary outcomes, without X.
+# Cross-fitted secondary calibration for discrete numeric outcomes and optional discrete X.
 # Prediction models and training target centers are learned outside each fold.
 # Analysis q is centered on pooled observational records; g is never recentered.
 # The same variance weights are used for each with/without calibration pair.
@@ -6,10 +6,13 @@
 .cv_secondary_evaluate <- function(df, secondary, g, basis, theta_init,
                                    sigma2.quantile, sigma2.lower,
                                    target_names = colnames(g),
-                                   y_levels = c(0, 1), yK = y_levels[1L]) {
+                                   y_levels = c(0, 1), yK = y_levels[1L],
+                                   X_cols = character(),
+                                   reference_state = NULL) {
   .secondary_evaluate_predictions(df, secondary, g, basis,
     sigma2.quantile = sigma2.quantile, sigma2.lower = sigma2.lower,
-    target_names = target_names, y_levels = y_levels, yK = yK, cv_theta_init = theta_init)
+    target_names = target_names, y_levels = y_levels, yK = yK, cv_theta_init = theta_init,
+    X_cols = X_cols, reference_state = reference_state)
 }
 
 #' Cross-fitted RSV with and without secondary-outcome calibration.
@@ -17,11 +20,12 @@
 #' Set y_levels to the numeric support of Y. yK defaults to its first level.
 #' For K > 2, weights[[stage]] has K-1 columns and effects[[stage]] stores
 #' the raw moment system and probability effects. tau is in the supplied units.
-#' Uses random forests without baseline X. Uses cv.rsv() for the
-#' unchanged primary nuisance/variance fits. Plugin is the default; regression
+#' Discrete X defines separate calibration and effect systems. Average the
+#' stratum effects using the experimental distribution of X. Uses cv.rsv()
+#' for primary nuisance and variance fits. Plugin is the default; regression
 #' uses cv.rsv()'s training-only preliminary effects, regressions and floors.
 #' Returns paired unit and variance-weighted stages on shared predictions.
-#' Pooled calibration solves one moment system, not an average of fold ratios.
+#' Within each stratum a single moment system pools out-of-fold predictions.
 #' Training-centered g and pooled analysis-centered q are stored separately.
 cv.rsv_secondary <- function(Y, D, S_e, S_o, R, secondary, models,
                              secondary_basis = NULL, q_model = models$Y,
@@ -41,6 +45,9 @@ cv.rsv_secondary <- function(Y, D, S_e, S_o, R, secondary, models,
   }
   Y[!S_o] <- NA_real_; D[!S_e] <- NA_real_
   R <- validate_R(R, length(Y))
+  X <- .secondary_X(roles$X, length(Y), R)
+  X_cols <- if (is.null(X)) character() else names(X)
+  XR <- if (is.null(X)) R else cbind(X, R)
   if (!is.numeric(R) || any(!is.finite(R))) stop("R must contain finite numeric predictors.")
   if (is.atomic(secondary) && is.null(dim(secondary))) secondary <- data.frame(secondary = secondary)
   secondary <- as.data.frame(secondary)
@@ -55,21 +62,29 @@ cv.rsv_secondary <- function(Y, D, S_e, S_o, R, secondary, models,
   }
   sigma2.method <- match.arg(sigma2.method)
   .variance_prediction_floor(1, sigma2.quantile, sigma2.lower)
-  state <- fit_secondary_targets(Y, secondary, S_o, S_e, y_levels, basis = secondary_basis)
+  state <- fit_secondary_targets(Y, secondary, S_o, S_e, y_levels, basis = secondary_basis, X = X)
+  check_folds <- function(folds) {
+    id <- .secondary_x_index(X, state$strata)
+    for (k in seq_len(nfolds)) {
+      .secondary_check_cells(id, Y, D, S_o & folds != k, S_e & folds != k, y_levels,
+                             paste("training fold", k))
+    }
+  }
+  if (!is.null(X) && !is.null(seed)) check_folds(make_folds(length(Y), nfolds, seed, clusters))
   target_names <- state$target_names
   if (is.null(base_fit)) {
     base <- cv.rsv(Y, D, S_e, S_o, R, models = models, nfolds = nfolds,
-      clusters = clusters, y_levels = y_levels, yK = yK, seed = seed,
+      clusters = clusters, y_levels = y_levels, yK = yK, seed = seed, X = X,
       num.threads = num.threads, sigma2.method = sigma2.method,
       sigma2_model = sigma2_model, sigma2.quantile = sigma2.quantile,
       sigma2.lower = sigma2.lower)
   } else {
     # Compare alternative secondary bases on the SAME primary nuisance
-    # predictions. Accept only an aligned ordinary CV fit without X.
+    # predictions. Check the covariates and their order as well as the masks.
     # The caller must have fitted it with the indicated seed/model settings.
     same <- function(a, b) isTRUE(all.equal(a, b, tolerance = 0, check.attributes = FALSE))
     if (!inherits(base_fit, "cv.rsv") || is.null(seed) ||
-        !is.null(base_fit$X) || !same(base_fit$y_levels, y_levels) ||
+        !identical(.secondary_X(base_fit$X, length(Y)), X) || !same(base_fit$y_levels, y_levels) ||
         !same(base_fit$yK %||% base_fit$y_levels[1L], yK) ||
         !same(base_fit$Y, Y) || !same(base_fit$D, D) ||
         !identical(as.logical(base_fit$S_e), S_e) ||
@@ -85,6 +100,7 @@ cv.rsv_secondary <- function(Y, D, S_e, S_o, R, secondary, models,
     }
     base <- base_fit
   }
+  if (!is.null(X) && is.null(seed)) check_folds(base$fold_ids)
   g <- matrix(0, length(Y), length(target_names), dimnames = list(NULL, target_names))
   training_states <- vector("list", nfolds)
   training_errors <- rep(NA_character_, nfolds)
@@ -93,17 +109,20 @@ cv.rsv_secondary <- function(Y, D, S_e, S_o, R, secondary, models,
     train <- base$fold_ids != k; test <- base$fold_ids == k
     error <- tryCatch({
       train_state <- fit_secondary_targets(Y[train], secondary[train, , drop = FALSE],
-        S_o[train], S_e[train], y_levels, basis = secondary_basis)
+        S_o[train], S_e[train], y_levels, basis = secondary_basis,
+        X = if (!is.null(X)) X[train, , drop = FALSE])
+      .secondary_check_support(train_state, state)
       if (!identical(train_state$target_names, target_names)) {
         stop("Training support changes calibration targets; use adequate cell support.")
       }
       q_train <- apply_secondary_targets(train_state, Y[train], S_o[train],
-        secondary[train, , drop = FALSE], S_e[train])
+        secondary[train, , drop = FALSE], S_e[train],
+        X = if (!is.null(X)) X[train, , drop = FALSE])
       fits <- vector("list", ncol(q_train))
       for (j in seq_len(ncol(q_train))) {
-        fitted <- fit_secondary_regression(R[train, , drop = FALSE], q_train[, j],
+        fitted <- fit_secondary_regression(XR[train, , drop = FALSE], q_train[, j],
           q_model, if (is.null(seed)) NULL else seed + 3L + j, num.threads,
-          R_predict = R[test, , drop = FALSE])
+          R_predict = XR[test, , drop = FALSE])
         g[test, j] <- fitted$predictions
         if (keep_fits) fits[[j]] <- fitted$model
       }
@@ -117,9 +136,10 @@ cv.rsv_secondary <- function(Y, D, S_e, S_o, R, secondary, models,
     }
   }
   df <- .ensure_numeric_indicators(cbind(data.frame(Y, D, S_e, S_o), base$pooled_predictions))
-  theta_init <- compute_theta_init(df, y_levels, yK = yK, X_cols = character())
+  theta_init <- compute_theta_init(df, y_levels, yK = yK, X_cols = X_cols)
   evaluated <- .cv_secondary_evaluate(df, secondary, g, secondary_basis,
-    theta_init, sigma2.quantile, sigma2.lower, y_levels = y_levels, yK = yK)
+    theta_init, sigma2.quantile, sigma2.lower, y_levels = y_levels, yK = yK,
+    X_cols = X_cols)
   if (any(!is.na(training_errors))) {
     evaluated$results$status[c(2, 4)] <- paste("Secondary training failed:", paste(
       paste0("fold ", which(!is.na(training_errors)), ": ", training_errors[!is.na(training_errors)]),
@@ -128,6 +148,7 @@ cv.rsv_secondary <- function(Y, D, S_e, S_o, R, secondary, models,
   final <- evaluated$results[evaluated$results$stage == "calibrated_weighted", ]
   result <- c(evaluated, list(coefficients = final$tau, relevance = final$denominator,
     data = df, secondary = secondary, g = g, secondary_basis = secondary_basis,
+    X = X, X_cols = X_cols,
     theta_init = theta_init, training_states = training_states, training_errors = training_errors,
     fold_ids = base$fold_ids,
     nfolds = nfolds, clusters = clusters, pooled_predictions = base$pooled_predictions,
@@ -167,7 +188,9 @@ add_se.cv.rsv_secondary <- function(object, method = "score_bootstrap", B = 1000
       object$secondary[rows, , drop = FALSE], object$g[rows, , drop = FALSE],
       object$secondary_basis, object$theta_init, object$sigma2.quantile,
       object$sigma2.lower, colnames(object$q), object$state$y_levels,
-      object$yK %||% object$state$y_levels[1L]), error = function(e) {
+      object$yK %||% object$state$y_levels[1L],
+      X_cols = object$X_cols %||% character(),
+      reference_state = object$state), error = function(e) {
         out <- object$results
         out[setdiff(names(out), c("stage", "status"))] <- NA_real_
         out$status <- conditionMessage(e)

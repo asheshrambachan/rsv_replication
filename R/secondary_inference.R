@@ -79,7 +79,9 @@ add_se.rsv_secondary <- function(object, method = "score_bootstrap", B = 1000L,
         if (is.null(object$raw_sigma)) NULL else object$raw_sigma[rows],
         object$sigma2.quantile, object$sigma2.lower, colnames(object$q),
         object$state$y_levels, object$yK %||% object$state$y_levels[1L],
-        raw_without = object$raw_without[rows])
+        raw_without = object$raw_without[rows],
+        X_cols = object$X_cols %||% character(),
+        reference_state = object$state)
       if (by_level) level_draws[[b]] <- .secondary_level_matrix(evaluated)
       evaluated$results
     }, error = function(e) {

@@ -287,6 +287,26 @@ local({
               equal(diff$ci_lower, diff$estimate - qnorm(.95) * diff$se))
   }
   cat("PASS: binary and four-bin Q1 effects with and without employment, paired differences and exports.\n")
+  # A shuffled key must leave the common sample, masking and Q1 scores intact.
+  # Let the two arms have deliberately different district composition.
+  district <- ifelse(x %% 10 < ifelse(treated, 7, 4), "A", "B")
+  lookup <- data.frame(shrid2 = rev(x), district = rev(district))
+  settings <- getOption("rsv.secondary.consumption.settings")
+  settings$covariates <- lookup
+  settings["output_dir"] <- list(NULL)
+  options(rsv.secondary.consumption.settings = settings)
+  invisible(capture.output(source("tests/secondary_discrete_consumption_experiment.R", local = TRUE)))
+  adjusted <- discrete_consumption_experiment
+  expected <- sum(vapply(c("A", "B"), function(name) {
+    arm <- district == name
+    mean(arm[treated | control]) *
+      (mean(fixture$Ycons[arm & treated]) - mean(fixture$Ycons[arm & control]))
+  }, numeric(1)))
+  stopifnot(identical(as.character(adjusted$fit$X$district), district[keep]),
+            identical(adjusted$bins, four$bins), identical(adjusted$fit$data$Y, four$fit$data$Y),
+            identical(adjusted$fit$bootstrap$clusters, four$fit$bootstrap$clusters),
+            equal(adjusted$q1_comparison$estimate[1], 100 * expected))
+  cat("PASS: keyed X, same villages and scores, experimental stratum benchmark.\n")
   fixture$Ycons[excluded] <- 1L - fixture$Ycons[excluded]
   write.csv(fixture, input, row.names = FALSE)
   fails(source("tests/secondary_discrete_consumption_experiment.R", local = TRUE),

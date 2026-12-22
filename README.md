@@ -59,6 +59,23 @@ Download the replication package from [openICPSR](https://www.openicpsr.org/open
 source("code/smartcards/00_run_all.R")
 ```
 
+#### Optional Smartcards covariate comparison
+
+The consumption experiment uses binary and four-bin versions of the same outcome. It compares RSV with and without linear employment calibration on a common set of villages. The default runs use no covariates, district, 2001 village population density, and 2001 mandal banking coverage separately.
+
+Start from the cleaned village data and the mandal crosswalk. The baseline script reads the 2001 SHRUG Census Abstract, Village Directory, rural and urban Census keys, and the original replication package's mandal balance table. It saves a separate table keyed by `shrid2`.
+
+```r
+source("code/smartcards/01_data_construction/05_baseline_covariates.R")
+source("tests/secondary_consumption_covariates_experiment.R")
+```
+
+The paired report is saved in `figures/smartcards/discrete_consumption_x/comparison.md`. To rebuild the report alone, source `code/smartcards/05_figures/12_consumption_covariates.R`.
+
+`rsv()`, `cv.rsv()`, `rsv_secondary()` and `cv.rsv_secondary()` average the effects for discrete `X` using the experimental distribution $P(X=x\mid S_e=1)$. A village in both samples counts once toward these shares. Observational-only villages contribute to estimation within strata and have zero weight in the final average. Each bootstrap draw recomputes the shares from its resampled experimental rows. Refit saved models that used pooled shares before reporting results.
+
+Each combination of covariates needs observational support for every primary outcome level and experimental support for both treatment arms. Cross-fitting also requires that support in each training sample. The Smartcards score bootstrap holds predictions fixed and re-estimates calibration coefficients in each draw.
+
 ### Uganda forest cover: deforestation simulation
 
 Simulation study calibrated to a payments-for-ecosystem-services (PES) experiment in Uganda ([Jayachandran et al. 2017](https://doi.org/10.1126/science.aan0568)). Uses Hansen Global Forest Change tiles and MOSAIKS satellite features to assess RSV performance with and without experimental outcomes.

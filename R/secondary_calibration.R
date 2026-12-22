@@ -17,8 +17,42 @@
 # indicators to encode full joint conditional-mean calibration. Omit one
 # reference category to avoid redundant centered indicator columns.
 #
-# X is intentionally unsupported. With X, centering must condition on (X,Y),
-# Do not silently pool X strata. Continuous X needs a separate nuisance model.
+# With discrete X, each observed combination defines a stratum. Center the
+# same target coordinates within (X,Y) and fit their regressions on (X,R).
+
+.secondary_X <- function(X, n, R = NULL) {
+  if (is.null(X)) return(NULL)
+  if (is.atomic(X) && is.null(dim(X))) X <- data.frame(X = X)
+  if (!is.data.frame(X) && !is.matrix(X)) stop("Supply discrete covariates in a data frame or matrix.")
+  X <- as.data.frame(X)
+  if (nrow(X) != n || !ncol(X)) stop("X must have a column and one row per observation.")
+  forbidden <- c("Y", "D", "S_e", "S_o", "denom", "D1", "D0", "cnt", "n", "w",
+                 "weight", "tau", "numerator", "denominator", "separation", "balance",
+                 "M_condition", "status", colnames(R))
+  if (anyNA(names(X)) || any(!nzchar(names(X))) || anyDuplicated(names(X)) ||
+      any(names(X) %in% forbidden) ||
+      any(grepl("^(Y[-0-9]|pred_|count_|theta_|delta_|H_Y)", names(X)))) {
+    stop("X needs unique column names distinct from imagery and internal score columns.")
+  }
+  for (v in names(X)) {
+    x <- X[[v]]
+    if (!is.null(dim(x)) || !(is.numeric(x) || is.logical(x) || is.factor(x) || is.character(x)) ||
+        anyNA(x) || (is.numeric(x) && any(!is.finite(x)))) {
+      stop("X must contain finite, nonmissing discrete values: ", v)
+    }
+    if (is.character(x)) X[[v]] <- factor(x)
+  }
+  X
+}
+
+.secondary_x_index <- function(X, strata) {
+  if (is.null(strata) || is.null(X) || !identical(names(X), names(strata))) {
+    stop("X columns must match the fitted strata.")
+  }
+  index <- vctrs::vec_match(X, strata)
+  if (anyNA(index)) .secondary_target_stop("unseen_stratum", "Unseen X stratum.", which(is.na(index)))
+  index
+}
 
 .secondary_target_stop <- function(reason, message, rows = integer(), diagnostics = NULL) {
   stop(structure(list(message = message, call = NULL, reason = reason,
@@ -27,7 +61,6 @@
 }
 
 .secondary_target_roles <- function(Y, S_o, S_e, y_levels, X) {
-  if (!is.null(X)) stop("X is not supported yet: centering must condition on (X,Y).")
   n <- length(Y)
   if (!n || !(is.numeric(Y) || is.logical(Y)) || !is.null(dim(Y))) {
     stop("Y must be a nonempty numeric or logical vector.")
@@ -54,7 +87,7 @@
   if (length(bad)) .secondary_target_stop(
     "unknown_outcome", "Observational Y contains levels outside y_levels.", bad
   )
-  list(n = n, S_o = S_o, S_e = S_e)
+  list(n = n, S_o = S_o, S_e = S_e, X = .secondary_X(X, n))
 }
 
 .secondary_target_basis <- function(secondary, roles, basis, expected = NULL) {
@@ -275,6 +308,8 @@ secondary_joint_basis <- function() {
 #' Returns the centering means and basis information needed by
 #' apply_secondary_targets(), with support/rank checks in $diagnostics.
 #' y_levels may contain any fixed finite set of numeric primary-outcome levels.
+#' X can have multiple discrete columns. Every stratum needs observational
+#' support for each Y level. Constants contribute no restriction in that cell.
 fit_secondary_targets <- function(
     Y, secondary, S_o, S_e = NULL, y_levels = c(0, 1), basis = NULL,
     rank_tolerance = 1e-10, X = NULL) {
@@ -291,10 +326,20 @@ fit_secondary_targets <- function(
     "selected_moments"
   }
   span_required <- scope == "selected_moments"
-  groups <- diagnostics <- vector("list", length(y_levels))
+  X <- roles$X
+  strata <- if (!is.null(X)) .secondary_joint_support(X)
+  x_id <- if (is.null(X)) rep.int(1L, roles$n) else .secondary_x_index(X, strata)
+  nx <- if (is.null(X)) 1L else nrow(strata)
+  sizes <- tabulate(x_id, nx)
+  if (!is.null(X) && any(tabulate(x_id[input$rows], nx) < length(y_levels))) {
+    .secondary_target_stop("empty_group", "Insufficient observational records to cover all Y levels in each X stratum.")
+  }
+  groups <- diagnostics <- vector("list", nx * length(y_levels))
   target_names <- character()
-  for (j in seq_along(y_levels)) {
-    idx <- which(Y[input$rows] == y_levels[j])
+  for (i in seq_along(groups)) {
+    j <- (i - 1L) %% length(y_levels) + 1L
+    s <- (i - 1L) %/% length(y_levels) + 1L
+    idx <- which(x_id[input$rows] == s & Y[input$rows] == y_levels[j])
     x <- input$values[idx, , drop = FALSE]
     n_y <- length(idx)
     support <- .secondary_joint_support(x)
@@ -322,8 +367,8 @@ fit_secondary_targets <- function(
       "constant_basis"
     } else if (rank < p) "singular_covariance" else "ok"
     eig_values <- if (is.null(eig)) numeric() else eig$values
-    diagnostics[[j]] <- data.frame(
-      Y = y_levels[j], n_observational = n_y, cell_probability = n_y / roles$n,
+    diagnostics[[i]] <- data.frame(
+      Y = y_levels[j], n_observational = n_y, cell_probability = n_y / sizes[s],
       basis_dimension = p, rank = rank, n_joint_categories_observed = nrow(support),
       eigenvalue_min = if (length(eig_values)) min(eig_values) else NA_real_,
       eigenvalue_max = if (length(eig_values)) max(eig_values) else NA_real_,
@@ -333,11 +378,12 @@ fit_secondary_targets <- function(
       calibration_scope = scope, span_assumption_required = span_required,
       full_conditional_calibration_established = FALSE, status = status
     )
-    columns <- length(target_names) + seq_len(p)
+    if (!is.null(X)) diagnostics[[i]] <- cbind(strata[s, , drop = FALSE], diagnostics[[i]])
     names_y <- if (p) paste0("q_Y", y_levels[j], "_", make.names(colnames(group_basis))) else character()
-    target_names <- c(target_names, names_y)
-    groups[[j]] <- list(
-      Y = y_levels[j], mean = mu, target_columns = columns,
+    names_y <- make.unique(names_y)
+    target_names <- union(target_names, names_y)
+    groups[[i]] <- list(
+      Y = y_levels[j], stratum = s, mean = mu, target_columns = match(names_y, target_names),
       no_secondary_variation = no_variation,
       # For continuous bases only constant groups need an empirical support
       # restriction. Joint indicators always require frozen category support.
@@ -352,7 +398,8 @@ fit_secondary_targets <- function(
     )), diagnostics = diagnostics
   )
   structure(list(
-    version = 2L, y_levels = y_levels, basis = basis, basis_type = type,
+    version = if (is.null(X)) 2L else 3L, y_levels = y_levels, basis = basis, basis_type = type,
+    strata = strata,
     secondary_names = input$secondary_names,
     basis_names = if (type != "joint_categories") colnames(b) else NULL,
     target_names = make.unique(target_names), groups = groups,
@@ -364,7 +411,7 @@ fit_secondary_targets <- function(
 print.secondary_target_state <- function(x, ...) {
   cat("Secondary-target centering; basis:", x$basis_type, "\n")
   summary <- data.frame(
-    Y = x$y_levels,
+    Y = x$diagnostics$Y,
     n_observational = x$diagnostics$n_observational,
     means = vapply(x$groups, function(group) {
       if (!length(group$mean)) return("none (no variation)")
@@ -373,6 +420,7 @@ print.secondary_target_state <- function(x, ...) {
     }, character(1)),
     row.names = NULL
   )
+  if (!is.null(x$strata)) summary <- cbind(x$diagnostics[names(x$strata)], summary)
   print(summary, row.names = FALSE)
   invisible(x)
 }
@@ -382,7 +430,7 @@ print.secondary_target_state <- function(x, ...) {
 #' A novel joint category, or variation in a previously constant group, is an
 #' explicit support error rather than a silently zero-filled restriction.
 apply_secondary_targets <- function(state, Y, S_o, secondary = NULL, S_e = NULL, X = NULL) {
-  if (!inherits(state, "secondary_target_state") || !state$version %in% c(1L, 2L)) {
+  if (!inherits(state, "secondary_target_state") || !state$version %in% c(1L, 2L, 3L)) {
     stop("state must come from fit_secondary_targets().")
   }
   # Old unscaled states remain readable; transformed states must be refitted.
@@ -394,6 +442,8 @@ apply_secondary_targets <- function(state, Y, S_o, secondary = NULL, S_e = NULL,
     stop("Transformed target states are no longer supported; refit centering with fit_secondary_targets().")
   }
   roles <- .secondary_target_roles(Y, S_o, S_e, state$y_levels, X)
+  if (is.null(state$strata) != is.null(X)) stop("X must match the fitted centering state.")
+  if (!is.null(X)) x_id <- .secondary_x_index(roles$X, state$strata)
   q <- matrix(0, nrow = roles$n, ncol = length(state$target_names),
               dimnames = list(NULL, state$target_names))
   # Preserve compatibility with the previously saved binary target states.
@@ -425,7 +475,8 @@ apply_secondary_targets <- function(state, Y, S_o, secondary = NULL, S_e = NULL,
   }
   for (j in seq_along(state$groups)) {
     group <- state$groups[[j]]
-    idx <- which(Y[input$rows] == state$y_levels[j])
+    idx <- which(Y[input$rows] == group$Y)
+    if (!is.null(X)) idx <- idx[x_id[input$rows[idx]] == group$stratum]
     if (!length(idx)) next
     x <- input$values[idx, , drop = FALSE]
     if (!is.null(group$support)) {

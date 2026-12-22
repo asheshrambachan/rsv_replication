@@ -123,15 +123,17 @@ compute_counts <- function(df, y_levels, X_cols = character(0)) {
       left_join(YSo, by = X_cols)
   }
 
+  # Match the count columns explicitly. A covariate such as District
+  # or Year must survive normalization unchanged.
   out <- out %>%
     mutate(
       # Normalize. If S_e==1 subset had no rows for some group, D1/D0 will be NA -> treat as 0
-      across(starts_with("D", ignore.case = FALSE), ~ .x / denom, .names = "count_{.col}_Se"),
+      across(all_of(c("D1", "D0")), ~ .x / denom, .names = "count_{.col}_Se"),
 
       # Normalize all Y* columns (which are counts) into COUNT(Y=y,S_o|X=x)
-      across(starts_with("Y"), ~ .x / denom, .names = "count_{.col}_So")
+      across(all_of(cnt_cols), ~ .x / denom, .names = "count_{.col}_So")
     ) %>%
-    select(-denom, -starts_with("D", ignore.case = FALSE), -starts_with("Y", ignore.case = FALSE))
+    select(-all_of(c("denom", "D1", "D0", cnt_cols)))
 
   return(out)
 }
@@ -656,39 +658,50 @@ compute_theta <- function(
 }
 
 
-#' Compute average treatment effect (ATE) from stratified theta
-#'
-#' Averages theta estimates across X strata with weights proportional to
-#' stratum sizes. If no X, returns theta directly.
-#'
-#' @param df Original data frame (used to compute stratum weights)
-#' @param theta Data frame with theta estimates by X stratum
-#'
-#' @return One-row data frame with averaged theta estimates
-#'
-#' @details
-#' Computes theta_ATE = sum_x w_x * theta_x where w_x = n_x / n
-#'
-#' @keywords internal
-compute_theta_ate <- function(df, theta, stratum_weights = NULL) {
-  X_cols <- names(theta)[!startsWith(names(theta), "theta_Y")]
-
-  if (length(X_cols)==0) {
-    theta
-  } else {
-    wX <- if (!is.null(stratum_weights)) {
-      dplyr::rename(stratum_weights, w = .__w_sum__)
-    } else {
-      df %>%
-        count(across(all_of(X_cols)), name = "n") %>%
-        mutate(w = n / sum(n)) %>%
-        select(-n)
-    }
-
-    theta %>%
-      left_join(wX, by = X_cols) %>%
-      summarise(across(starts_with("theta_"), ~ sum(.x * w, na.rm = TRUE)))
+# Empirical P(X=x | S_e=1) in the current estimation sample or bootstrap
+# draw. Overlap records enter once. Optional weights are row multiplicities
+# or masses and must be normalized over experimental observations.
+.experimental_shares <- function(S_e, id, n_strata, weights = NULL) {
+  if (length(S_e) != length(id) || anyNA(id) || any(!S_e %in% 0:1)) {
+    stop("Experimental indicators and X strata must be complete and aligned.")
   }
+  exp_rows <- S_e == 1
+  if (is.null(weights)) {
+    mass <- tabulate(id[exp_rows], nbins = n_strata)
+  } else {
+    if (!is.numeric(weights) || length(weights) != length(id) ||
+        any(!is.finite(weights) | weights < 0)) {
+      stop("Supply one finite, nonnegative weight per observation.")
+    }
+    mass <- as.numeric(tapply(weights[exp_rows], factor(id[exp_rows], levels = seq_len(n_strata)),
+                              sum, default = 0))
+  }
+  if (!length(mass) || any(mass <= 0) || !is.finite(sum(mass))) {
+    stop("Each X stratum needs positive experimental mass.")
+  }
+  mass / sum(mass)
+}
+
+# The rows of theta and the per-stratum moment matrices come from the same
+# grouped solve. Match by covariate values, including when X has several columns.
+.aggregate_experimental_theta <- function(df, theta, weights = NULL) {
+  X_cols <- names(theta)[!startsWith(names(theta), "theta_Y")]
+  if (!length(X_cols)) return(list(theta_ate = theta, shares = NULL))
+  strata <- theta[X_cols]
+  if (anyNA(strata) || anyDuplicated(strata)) stop("Expected one estimate per nonmissing X stratum.")
+  id <- vctrs::vec_match(df[X_cols], strata)
+  shares <- .experimental_shares(df$S_e, id, nrow(strata), weights)
+  cols <- setdiff(names(theta), X_cols)
+  if (any(!is.finite(as.matrix(theta[cols])))) stop("Nonfinite effect in an X stratum.")
+  theta_ate <- summarise(theta, across(all_of(cols), ~ sum(.x * .env$shares)))
+  list(theta_ate = theta_ate, shares = shares)
+}
+
+#' Average probability contrasts over experimental observations.
+#' Without X the original one-row theta is returned unchanged.
+#' @keywords internal
+compute_theta_ate <- function(df, theta, weights = NULL) {
+  .aggregate_experimental_theta(df, theta, weights)$theta_ate
 }
 
 
@@ -704,9 +717,7 @@ compute_theta_ate <- function(df, theta, stratum_weights = NULL) {
 #' @return Scalar theta0 (final treatment effect estimate)
 #'
 #' @details
-#' Computes theta0 = sum_j y_j * theta_j + y_K * (1 - sum_j theta_j)
-#'
-#' This gives the expected value of Y under treatment.
+#' Computes the mean treatment effect as sum_j (y_j - y_K) * theta_j.
 #'
 #' @keywords internal
 compute_theta0 <- function(theta_ate, y_levels, yK) {
@@ -784,28 +795,17 @@ compute_estimate <- function(df, theta_init, y_levels, sigma2.lower = NULL, sigm
                             weights = weights, sigma2 = sigma2)
   theta <- theta_df$theta
 
-  # Average across X strata; optional observation weights (e.g. clustered bootstrap)
-  X_cols_est <- names(theta_init)[!startsWith(names(theta_init), "theta_Y")]
-  strat_w <- if (!is.null(weights) && length(X_cols_est) > 0) {
-    w_df <- df[, X_cols_est, drop = FALSE]
-    w_df[[".__bb_w__"]] <- weights
-    dplyr::group_by(w_df, dplyr::across(dplyr::all_of(X_cols_est))) %>%
-      dplyr::summarise(.__w_sum__ = sum(.__bb_w__), .groups = "drop")
-  } else NULL
-  theta_ate <- compute_theta_ate(df, theta, stratum_weights = strat_w)
+  # Bootstrap callers supply resampled rows, so these shares change per draw.
+  aggregate <- .aggregate_experimental_theta(df, theta, weights)
+  theta_ate <- aggregate$theta_ate
 
   # Convert to scalar
   yK <- .get_yK_value(y_levels, theta_init)
   theta0 <- compute_theta0(theta_ate, y_levels = y_levels, yK = yK)
 
-  # ATE-specific relevance: (lambda' J^{-1} lambda)^{-1} pooled with pi weights
+  # Use the same experimental distribution for ATE-specific relevance.
   denom_list <- theta_df$denominator$denominator
-  pi_weights <- if (length(X_cols_est) > 0 && length(denom_list) > 1) {
-    counts   <- dplyr::count(df, dplyr::across(dplyr::all_of(X_cols_est)))
-    denom_joined <- dplyr::left_join(theta_df$denominator, counts, by = X_cols_est)
-    denom_joined$n / sum(denom_joined$n)
-  } else NULL
-  relevance_ate <- compute_relevance_ate(denom_list, y_levels, yK, pi_weights)
+  relevance_ate <- compute_relevance_ate(denom_list, y_levels, yK, aggregate$shares)
 
   list(
     coefficients = structure(theta0, names = "D"),

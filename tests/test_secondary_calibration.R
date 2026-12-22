@@ -74,11 +74,13 @@ redundant <- function(x) cbind(a = x[[1]], b = 2 * x[[1]])
 e <- expect_reason(fit_secondary_targets(Y, continuous, S_o, S_e, basis = redundant),
                    "invalid_groups")
 stopifnot(all(e$diagnostics$status == "singular_covariance"))
-# Reject continuous inputs without a deliberately specified basis, and X until
-# conditional centering is implemented.
+# Continuous secondary measurements require a basis. A single X stratum
+# reproduces the original centering, but missing covariates are rejected.
 stopifnot(inherits(tryCatch(fit_secondary_targets(Y, continuous, S_o, S_e),
                            error = identity), "error"))
-stopifnot(inherits(tryCatch(fit_secondary_targets(Y, T, S_o, S_e, X = rep(0, 8)),
+one_x <- fit_secondary_targets(Y, T, S_o, S_e, X = rep(0, 8))
+stopifnot(identical(q, apply_secondary_targets(one_x, Y, S_o, T, S_e, X = rep(0, 8))))
+stopifnot(inherits(tryCatch(fit_secondary_targets(Y, T, S_o, S_e, X = c(NA, rep(0, 7))),
                            error = identity), "error"))
 # Verify transformation functions cannot read experimental-only secondary data.
 observational_only_basis <- function(x) {

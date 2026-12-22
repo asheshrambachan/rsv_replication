@@ -34,9 +34,9 @@
 #'     \itemize{
 #'       \item Fits prediction models on all folds except k
 #'       \item Makes predictions on fold k
-#'       \item Computes RSV estimate on fold k
 #'     }
-#'   \item Returns average estimate across all folds
+#'   \item Pools out-of-fold predictions and estimates effects within each X stratum.
+#'   \item Averages stratum effects using experimental frequencies across all folds.
 #' }
 #'
 #' Cross-fitting provides less biased estimates than resubstitution

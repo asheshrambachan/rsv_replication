@@ -14,6 +14,7 @@
 #' @param S_o Observational sample indicator (logical or 0/1).
 #' @param R Remote sensing variables (matrix or data frame).
 #' @param X Discrete covariates (matrix or data frame, optional). All columns will be used.
+#'   Stratum effects are averaged using the distribution of X among rows with S_e = 1.
 #' @param yK Reference category for Y.
 #' @param models Named list providing model specifications for all four models.
 #'   Must contain elements \code{Y}, \code{D}, \code{S_e}, \code{S_o}, where each
